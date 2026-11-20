@@ -86,7 +86,6 @@ $opsSummary = [
     'maintenance_month_total' => 0,
     'maintenance_month_passed' => 0,
     'last_backup_at' => '',
-    'ai_attention' => 0,
 ];
 
 $loadError = '';
@@ -189,7 +188,6 @@ try {
 
     $lastBackup = $connection->query("SELECT MAX(completed_at) FROM aics_admin_backup_runs WHERE status = 'success'")?->fetch_row();
     $opsSummary['last_backup_at'] = (string) ($lastBackup[0] ?? '');
-    $opsSummary['ai_attention'] = aics_ai_gate_attention_count($connection);
 
     $connection->close();
 } catch (Throwable) {
@@ -242,7 +240,6 @@ $lastBackupTs = $opsSummary['last_backup_at'] !== '' ? strtotime($opsSummary['la
 if ($lastBackupTs !== false) {
     $backupDays = max(0, (int) floor((time() - $lastBackupTs) / 86400));
 }
-$aiAttention = (int) $opsSummary['ai_attention'];
 $failedLogins = (int) $opsSummary['failed_logins_24h'];
 $unauthorized = (int) $opsSummary['unauthorized_24h'];
 $restricted = (int) $opsSummary['restricted_accounts'];
@@ -250,11 +247,6 @@ $maintenanceTotal = (int) $opsSummary['maintenance_month_total'];
 $maintenanceFailed = max(0, $maintenanceTotal - (int) $opsSummary['maintenance_month_passed']);
 
 $statusRows = [];
-$statusRows[] = $aiAttention > 0
-    ? ['tone' => 'watch', 'icon' => 'fa-robot', 'text' => $aiAttention . ' ' . $plural($aiAttention, 'request needs', 'requests need') . ' your decision',
-        'detail' => 'AICS AI could not check their documents.', 'href' => $dashboardUrl . '?page=ai', 'action' => 'Review requests']
-    : ['tone' => 'ok', 'icon' => 'fa-robot', 'text' => 'No requests are waiting for your decision',
-        'detail' => 'AICS AI sends checked requests straight to PSWDO.', 'href' => $dashboardUrl . '?page=ai', 'action' => 'Open AICS AI'];
 if ($unauthorized > 0) {
     $statusRows[] = ['tone' => 'alert', 'icon' => 'fa-user-secret', 'text' => $unauthorized . ' unauthorized access ' . $plural($unauthorized, 'attempt', 'attempts') . ' in the last 24 hours',
         'detail' => 'Someone without admin rights tried to open admin pages.', 'href' => $dashboardUrl . '?page=logs', 'action' => 'View security logs'];
@@ -428,7 +420,6 @@ admin_render_page_head('fa-chart-line', 'Overview', 'What needs your attention t
               <strong>In this period</strong>
               <p><span id="dashboard-trend-total"><?= $trendSubmittedTotal ?></span> requests were submitted.</p>
             </div>
-            <a href="<?= admin_h($paths['dashboard_url']) ?>?page=ai">Open AICS AI Screening</a>
           </div>
         </article>
       </section>

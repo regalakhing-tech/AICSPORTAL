@@ -138,7 +138,7 @@ $tests['testStalledReviewIsRetried'] = function () use ($c): void {
     gate_db_assert(gate_value($c, "SELECT ai_gate_status FROM aics_requests WHERE id = {$id}") === 'pending', 'never released while retrying');
 };
 
-$tests['testLaunchFailureEndsInAdminReview'] = function () use ($c): void {
+$tests['testLaunchFailureGoesToPswdo'] = function () use ($c): void {
     gate_reset_workers($c);
     putenv('AICS_AI_GATE_TEST_LAUNCH=fail');
     [$id, , $reviewId] = gate_fixture($c, 'processing');
@@ -150,11 +150,10 @@ $tests['testLaunchFailureEndsInAdminReview'] = function () use ($c): void {
         if (end($states) !== 'pending') break;
         $c->query("UPDATE document_ai_reviews SET processed_at = NOW() - INTERVAL 1 HOUR WHERE id = {$reviewId}");
     }
-    gate_db_assert(!in_array('released', $states, true), 'never released');
-    gate_db_assert(gate_value($c, "SELECT CONCAT(ai_gate_status, '/', ai_gate_reason) FROM aics_requests WHERE id = {$id}") === 'admin_review/ai_unavailable', 'admin review after retries: ' . implode(',', $states));
+    gate_db_assert(gate_value($c, "SELECT CONCAT(ai_gate_status, '/', ai_gate_reason) FROM aics_requests WHERE id = {$id}") === 'released/ai_unavailable', 'with PSWDO after retries: ' . implode(',', $states));
     gate_db_assert((int) gate_value($c, "SELECT gate_retry_count FROM document_ai_reviews WHERE id = {$reviewId}") === 4, 'four retries');
-    gate_db_assert(gate_count($c, 'aics_ai_gate_events', $id, "event_type = 'ai_admin_review'") === 1, 'admin review event');
-    gate_db_assert(gate_count($c, 'aics_request_notifications', $id, "notification_stage = 'AICS AI: Being reviewed'") === 1, 'admin review notice');
+    gate_db_assert(gate_count($c, 'aics_ai_gate_events', $id, "event_type = 'ai_release' AND detail LIKE '%could not check every document%'") === 1, 'release logged with the reason');
+    gate_db_assert(gate_count($c, 'aics_request_notifications', $id, "notification_stage = 'Sent to PSWDO for review'") === 1, 'applicant told PSWDO has it');
 };
 
 $tests['testStaffReviewGoesToPswdo'] = function () use ($c): void {
@@ -176,7 +175,7 @@ $tests['testWaitingStaffReviewIsReleased'] = function () use ($c): void {
     $c->query("UPDATE aics_requests SET ai_gate_reason = 'ai_unavailable' WHERE id = {$down}");
     $result = aics_ai_gate_sync($c);
     gate_db_assert($result['released'] >= 1 && gate_value($c, "SELECT CONCAT(ai_gate_status, '/', ai_gate_reason) FROM aics_requests WHERE id = {$id}") === 'released/staff_review', 'waiting staff review released');
-    gate_db_assert(gate_value($c, "SELECT ai_gate_status FROM aics_requests WHERE id = {$down}") === 'admin_review', 'a request AICS AI could not check stays with the admin');
+    gate_db_assert(gate_value($c, "SELECT CONCAT(ai_gate_status, '/', ai_gate_reason) FROM aics_requests WHERE id = {$down}") === 'released/ai_unavailable', 'a request AICS AI could not check moves to PSWDO');
 };
 
 $tests['testWorkerCapLimitsDispatch'] = function () use ($c): void {
@@ -202,37 +201,6 @@ $tests['testReuploadReturnsToPending'] = function () use ($c): void {
     gate_db_assert(aics_ai_gate_sync($c, $id)['released'] === 1, 're-decided on the new result');
     aics_ai_gate_note_documents_changed($c, $id, null, 'applicant_edit');
     gate_db_assert(aics_ai_gate_is_released($c, $id) && gate_count($c, 'aics_ai_gate_events', $id, "event_type = 'applicant_edit'") === 1, 'released stays released; edit logged');
-};
-
-$tests['testAdminActions'] = function () use ($c): void {
-    gate_reset_workers($c);
-    $admin = (int) gate_value($c, 'SELECT id FROM aics_accounts ORDER BY id LIMIT 1');
-    $adminId = $admin > 0 ? $admin : null;
-    [$a] = gate_fixture($c, 'failed', ['gate_retry_count' => 4]);
-    aics_ai_gate_sync($c, $a);
-    gate_db_assert(aics_ai_gate_admin_request_reupload($c, $a, (int) $adminId), 'ask for re-upload');
-    gate_db_assert(gate_value($c, "SELECT ai_gate_status FROM aics_requests WHERE id = {$a}") === 'held', 'held after admin asks');
-    gate_db_assert(gate_count($c, 'aics_ai_gate_events', $a, "event_type = 'admin_reupload_request'") === 1, 'admin re-upload logged');
-    gate_db_assert(gate_count($c, 'aics_request_notifications', $a, "message_text LIKE '%needs a clearer copy%'") === 1, 'applicant told what to fix');
-
-    [$b] = gate_fixture($c, 'failed', ['gate_retry_count' => 4]);
-    aics_ai_gate_sync($c, $b);
-    gate_db_assert(aics_ai_gate_admin_release($c, $b, (int) $adminId), 'admin release');
-    gate_db_assert(aics_ai_gate_is_released($c, $b), 'released by admin');
-    gate_db_assert(gate_count($c, 'aics_ai_gate_events', $b, "event_type = 'admin_release'") === 1, 'admin release logged');
-    gate_db_assert(gate_count($c, 'aics_request_notifications', $b, "notification_stage = 'Sent to PSWDO for review' AND message_text LIKE '%Expected processing time: 1–3 office days (by %).'") === 1, 'admin release notice');
-    gate_db_assert(!aics_ai_gate_admin_release($c, $b, (int) $adminId), 'cannot release twice');
-
-    [$d, , $reviewId] = gate_fixture($c, 'failed', ['gate_retry_count' => 4]);
-    aics_ai_gate_sync($c, $d);
-    gate_db_assert(gate_value($c, "SELECT ai_gate_reason FROM aics_requests WHERE id = {$d}") === 'ai_unavailable', 'fixture reached admin');
-    $c->query("UPDATE aics_requests SET ai_gate_status = 'released' WHERE ai_gate_status = 'admin_review' AND id <> {$d}");
-    $retriedAll = aics_ai_gate_admin_retry($c, null, (int) $adminId);
-    gate_db_assert($retriedAll === 1, 'retry all, got ' . $retriedAll);
-    gate_db_assert(gate_value($c, "SELECT CONCAT(status, '/', attempt_count, '/', gate_retry_count) FROM document_ai_reviews WHERE id = {$reviewId}") === 'processing/0/0', 'requeued with a fresh retry budget');
-    gate_db_assert(gate_value($c, "SELECT ai_gate_status FROM aics_requests WHERE id = {$d}") === 'pending', 'pending again');
-    gate_db_assert(gate_count($c, 'aics_ai_gate_events', $d, "event_type = 'admin_retry'") === 1, 'admin retry logged');
-    gate_db_assert(in_array(['--request-id', $d], $GLOBALS['aics_ai_gate_test_launches'], true), 'worker started right away');
 };
 
 $tests['testPurge'] = function () use ($c): void {
@@ -265,8 +233,6 @@ $tests['testCancelledRequestIsIgnored'] = function () use ($c): void {
     $c->query("UPDATE aics_requests SET request_status = 'cancelled', ai_gate_updated_at = NOW() - INTERVAL 2 HOUR WHERE id = {$id}");
     $result = aics_ai_gate_sync($c);
     gate_db_assert($result['dispatched'] === 0 && $GLOBALS['aics_ai_gate_test_launches'] === [], 'no AI work for a cancelled request');
-    gate_db_assert(aics_ai_gate_attention_count($c) === (int) gate_value($c, "SELECT COUNT(*) FROM aics_requests WHERE ai_gate_status = 'admin_review'"), 'a cancelled request raises no admin alert');
-    gate_db_assert(!in_array($id, array_map('intval', array_column(aics_ai_gate_requests_in_state($c, 'pending'), 'id')), true), 'a cancelled request is not listed as waiting');
     $c->query("UPDATE document_ai_reviews ai JOIN aics_request_documents d ON d.id = ai.request_document_id SET ai.status = 'likely_valid' WHERE d.request_id = {$id}");
     aics_ai_gate_sync($c, $id);
     gate_db_assert(gate_count($c, 'aics_request_notifications', $id) === 0, 'a cancelled request is never announced to PSWDO');

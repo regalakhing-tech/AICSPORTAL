@@ -7,9 +7,9 @@ declare(strict_types=1);
  * PSWDO only receives requests whose documents AICS AI has checked.
  * Each request carries a gate state decided from its per-document AI review
  * statuses: `pending` (still checking), `held` (the applicant must replace a
- * document), `admin_review` (the AI could not finish) and `released`
- * (visible to PSWDO, including documents AICS AI marked for staff review).
- * Nothing is released on a timeout.
+ * document) and `released` (visible to PSWDO, including documents AICS AI
+ * marked for staff review or could not check after every retry). `admin_review`
+ * is a legacy state; the next sync moves those requests to PSWDO.
  */
 
 require_once __DIR__ . '/document-requirements.php';
@@ -30,7 +30,7 @@ function aics_ai_gate_env_int(string $name, int $default, int $minimum = 1): int
     return max($minimum, (int) trim($value));
 }
 
-/** Automatic retries per document before the request goes to the admin. */
+/** Automatic retries per document before the request goes to PSWDO unchecked. */
 function aics_ai_gate_max_retries(): int
 {
     return aics_ai_gate_env_int('AICS_AI_GATE_MAX_RETRIES', 4, 0);
@@ -49,7 +49,7 @@ function aics_ai_gate_retry_backoff_minutes(int $retriesDone): int
  * Decide a request's gate state from aics_ai_request_progress() documents
  * enriched with `retry_count` and `local_only` (aics_ai_gate_request_documents()).
  * A `failed` review or a local-only result (the AICS AI step did not run, so
- * only OCR checked it) is retried, then sent to the admin — never to PSWDO.
+ * only OCR checked it) is retried, then sent to PSWDO for staff to check.
  *
  * @return array{state:string, reason:string, blocking:list<array<string,mixed>>, retry:list<array<string,mixed>>, uncertain:list<array<string,mixed>>}
  */
@@ -85,7 +85,8 @@ function aics_ai_gate_decide(array $progress, ?int $maxRetries = null): array
     if ($blocking !== []) return $decision('held', 'blocked');
     if ($retry !== []) return $decision('pending', 'ai_failed');
     if ($checking) return $decision('pending', 'checking');
-    if ($exhausted) return $decision('admin_review', 'ai_unavailable');
+    // AICS AI could not check a document after every retry: PSWDO staff check it by hand.
+    if ($exhausted) return $decision('released', 'ai_unavailable');
     // AICS AI checked every document but wants a person to confirm a detail: PSWDO staff do that.
     if ($uncertain !== []) return $decision('released', 'staff_review');
     return $decision('released', 'passed');
@@ -603,6 +604,7 @@ function aics_ai_gate_release(mysqli $connection, array $request, string $from, 
     $detail = match ($reason) {
         'passed' => 'All documents passed the AICS AI check.',
         'staff_review' => 'AICS AI checked the documents; PSWDO staff will confirm the details it marked for review.',
+        'ai_unavailable' => 'AICS AI could not check every document; PSWDO staff will check them.',
         'no_documents' => 'No documents needed an AICS AI check.',
         default => 'Released to PSWDO by an administrator.',
     };
@@ -630,7 +632,7 @@ function aics_ai_gate_apply(mysqli $connection, array $request, array $decision,
     }
     if ($state === 'released') {
         if ($reason === 'passed' && !aics_ai_gate_priority_ready($connection, $request, $analyse)) return;
-        $stage = $reason === 'no_documents' ? 'ai_check_admin_release' : 'ai_check_passed';
+        $stage = in_array($reason, ['no_documents', 'ai_unavailable'], true) ? 'ai_check_admin_release' : 'ai_check_passed';
         if (aics_ai_gate_release($connection, $request, $from, $reason, $stage, 'ai_release', null)) $totals['released']++;
         return;
     }
@@ -682,8 +684,8 @@ function aics_ai_gate_sync(mysqli $connection, ?int $requestId = null, bool $dri
     $totals = ['released' => 0, 'held' => 0, 'admin_review' => 0, 'dispatched' => 0, 'retried' => 0];
     aics_ai_gate_ensure_schema($connection);
     aics_ai_gate_purge_events($connection);
-    // Also picks up requests an older rule left with the admin for staff review, so they move on to PSWDO.
-    $sql = "SELECT id, reference_no, ai_gate_status, ai_gate_reason FROM aics_requests WHERE (ai_gate_status = 'pending' OR (ai_gate_status = 'admin_review' AND ai_gate_reason = 'uncertain')) AND " . aics_ai_gate_active_sql()
+    // Also picks up requests an older rule left waiting for the admin, so they move on to PSWDO.
+    $sql = "SELECT id, reference_no, ai_gate_status, ai_gate_reason FROM aics_requests WHERE ai_gate_status IN ('pending', 'admin_review') AND " . aics_ai_gate_active_sql()
         . ($requestId !== null ? ' AND id = ' . (int) $requestId : '')
         . ' ORDER BY COALESCE(ai_gate_updated_at, created_at), id LIMIT ' . max(1, $batch);
     $result = $connection->query($sql);
@@ -736,59 +738,6 @@ function aics_ai_gate_request_row(mysqli $connection, int $requestId): ?array
     $row = $stmt->get_result()?->fetch_assoc();
     $stmt->close();
     return is_array($row) ? $row : null;
-}
-
-/** Admin: send a request that has not passed to PSWDO. */
-function aics_ai_gate_admin_release(mysqli $connection, int $requestId, int $adminAccountId): bool
-{
-    aics_ai_gate_ensure_schema($connection);
-    $request = aics_ai_gate_request_row($connection, $requestId);
-    if ($request === null || $request['ai_gate_status'] === 'released') return false;
-    return aics_ai_gate_release($connection, $request, (string) $request['ai_gate_status'], 'admin', 'ai_check_admin_release', 'admin_release', $adminAccountId > 0 ? $adminAccountId : null);
-}
-
-/** Admin: send an admin-review request back to the applicant to replace the doubtful documents. */
-function aics_ai_gate_admin_request_reupload(mysqli $connection, int $requestId, int $adminAccountId): bool
-{
-    aics_ai_gate_ensure_schema($connection);
-    $request = aics_ai_gate_request_row($connection, $requestId);
-    if ($request === null || $request['ai_gate_status'] !== 'admin_review') return false;
-    $decision = aics_ai_gate_decide(aics_ai_gate_request_documents($connection, $requestId));
-    $items = array_merge($decision['uncertain'], $decision['blocking'], $decision['retry']);
-    if ($items === [] || !aics_ai_gate_transition($connection, $requestId, 'admin_review', 'held', 'admin_reupload')) return false;
-    foreach ($items as $doc) {
-        aics_ai_gate_log_event($connection, $requestId, 'admin_reupload_request', (string) $doc['document_type'], (string) $doc['status'], 'Administrator asked the applicant for a clearer copy.', $adminAccountId > 0 ? $adminAccountId : null);
-    }
-    $items = array_map(static fn (array $doc): array => ['status' => 'needs_staff_review'] + $doc, $items);
-    aics_ai_gate_notify($connection, $requestId, 'ai_check_hold', aics_ai_gate_applicant_message('ai_check_hold', (string) $request['reference_no'], $items, 0, 'STANDARD'));
-    return true;
-}
-
-/**
- * Admin: check again with a fresh retry budget — one request, or (null) every
- * request the AI could not finish. Returns the number of requests retried.
- */
-function aics_ai_gate_admin_retry(mysqli $connection, ?int $requestId, int $adminAccountId): int
-{
-    aics_ai_gate_ensure_schema($connection);
-    $sql = "SELECT id, reference_no, ai_gate_status, ai_gate_reason FROM aics_requests WHERE ai_gate_status IN ('admin_review', 'pending') AND " . aics_ai_gate_active_sql()
-        . ($requestId !== null ? ' AND id = ' . (int) $requestId : " AND ai_gate_status = 'admin_review' AND ai_gate_reason = 'ai_unavailable'");
-    $result = $connection->query($sql);
-    $retried = 0;
-    foreach ($result ? $result->fetch_all(MYSQLI_ASSOC) : [] as $request) {
-        $id = (int) $request['id'];
-        $decision = aics_ai_gate_decide(aics_ai_gate_request_documents($connection, $id));
-        $requeued = 0;
-        foreach (array_merge($decision['retry'], $decision['uncertain']) as $doc) {
-            if (($doc['status'] === 'failed' || !empty($doc['local_only'])) && aics_ai_gate_requeue_review($connection, (int) $doc['review_id'], true)) $requeued++;
-        }
-        if ($requeued === 0) continue;
-        if ($request['ai_gate_status'] !== 'pending') aics_ai_gate_transition($connection, $id, (string) $request['ai_gate_status'], 'pending', 'checking');
-        aics_ai_gate_log_event($connection, $id, 'admin_retry', null, null, 'Administrator asked AICS AI to check ' . $requeued . ' document(s) again.', $adminAccountId > 0 ? $adminAccountId : null);
-        aics_ai_gate_sync($connection, $id);
-        $retried++;
-    }
-    return $retried;
 }
 
 /** True when the AI worker will find an AICS AI key, resolved like ai_processor/config.py does. */
@@ -865,63 +814,6 @@ function aics_ai_gate_applicant_items(mysqli $connection, int $requestId): array
         ];
     }
     return $items;
-}
-
-/** Minutes a request may wait for AICS AI before the admin is alerted. */
-function aics_ai_gate_alert_minutes(): int
-{
-    return aics_ai_gate_env_int('AICS_AI_GATE_ALERT_MINUTES', 30);
-}
-
-/** Requests needing the admin: admin review, plus checks waiting past the alert time. */
-function aics_ai_gate_attention_count(mysqli $connection): int
-{
-    aics_ai_gate_ensure_schema($connection);
-    $minutes = aics_ai_gate_alert_minutes();
-    $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM aics_requests WHERE " . aics_ai_gate_active_sql() . " AND (ai_gate_status = 'admin_review' OR (ai_gate_status = 'pending' AND COALESCE(ai_gate_updated_at, created_at) < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ? MINUTE)))");
-    if (!$stmt) return 0;
-    $stmt->bind_param('i', $minutes);
-    $stmt->execute();
-    $total = (int) ($stmt->get_result()?->fetch_assoc()['total'] ?? 0);
-    $stmt->close();
-    return $total;
-}
-
-/** @return list<array<string,mixed>> Requests in one gate state, longest waiting first. */
-function aics_ai_gate_requests_in_state(mysqli $connection, string $state, int $limit = 100): array
-{
-    aics_ai_gate_ensure_schema($connection);
-    $stmt = $connection->prepare('SELECT id, reference_no, beneficiary_complete_name, ai_gate_reason, TIMESTAMPDIFF(MINUTE, COALESCE(ai_gate_updated_at, created_at), CURRENT_TIMESTAMP) AS minutes_waiting FROM aics_requests WHERE ai_gate_status = ? AND ' . aics_ai_gate_active_sql() . ' ORDER BY COALESCE(ai_gate_updated_at, created_at), id LIMIT ?');
-    if (!$stmt) return [];
-    $stmt->bind_param('si', $state, $limit);
-    $stmt->execute();
-    $rows = $stmt->get_result()?->fetch_all(MYSQLI_ASSOC) ?: [];
-    $stmt->close();
-    return $rows;
-}
-
-/**
- * The 7-day admin log grouped by request, most recently active first.
- *
- * @return list<array{request_id:int, reference_no:string, ai_gate_status:string, ai_gate_reason:?string, events:list<array<string,mixed>>}>
- */
-function aics_ai_gate_recent_events(mysqli $connection, int $limitRequests = 100): array
-{
-    aics_ai_gate_ensure_schema($connection);
-    $result = $connection->query('SELECT e.id, e.request_id, e.event_type, e.document_type, e.verdict_status, e.detail, e.actor_account_id, e.created_at, r.reference_no, r.ai_gate_status, r.ai_gate_reason
-        FROM aics_ai_gate_events e INNER JOIN aics_requests r ON r.id = e.request_id
-        WHERE e.created_at >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 7 DAY)
-        ORDER BY e.created_at DESC, e.id DESC LIMIT 2000');
-    $groups = [];
-    foreach ($result ? $result->fetch_all(MYSQLI_ASSOC) : [] as $row) {
-        $id = (int) $row['request_id'];
-        if (!isset($groups[$id])) {
-            if (count($groups) >= $limitRequests) continue;
-            $groups[$id] = ['request_id' => $id, 'reference_no' => (string) $row['reference_no'], 'ai_gate_status' => (string) $row['ai_gate_status'], 'ai_gate_reason' => $row['ai_gate_reason'], 'events' => []];
-        }
-        $groups[$id]['events'][] = $row;
-    }
-    return array_values($groups);
 }
 
 /**

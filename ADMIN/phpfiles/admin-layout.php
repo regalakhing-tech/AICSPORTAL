@@ -24,7 +24,7 @@ function admin_render_page_start(
     foreach ($nav as $key => $item) {
         $groups[$item['group']][$key] = $item;
     }
-    $activeLabel = (string) ($nav[$activePage]['label'] ?? ($activePage === 'ai' ? 'AICS AI Screening' : 'Overview'));
+    $activeLabel = (string) ($nav[$activePage]['label'] ?? 'Overview');
     ?>
 <!doctype html>
 <html lang="en">

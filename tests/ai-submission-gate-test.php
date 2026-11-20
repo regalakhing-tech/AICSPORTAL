@@ -22,20 +22,20 @@ gate_assert($retry['state'] === 'pending' && $retry['reason'] === 'ai_failed' &&
 gate_assert($d([$doc('processing')])['reason'] === 'checking', 'still checking');
 gate_assert($d([$doc('failed', 3), $doc('processing')])['reason'] === 'checking', 'waits for other documents before giving up');
 $gaveUp = $d([$doc('failed', 3, 4), $doc('likely_valid')]);
-gate_assert($gaveUp['state'] === 'admin_review' && $gaveUp['reason'] === 'ai_unavailable' && $gaveUp['uncertain'][0]['review_id'] === 4, 'exhausted retries go to admin');
+gate_assert($gaveUp['state'] === 'released' && $gaveUp['reason'] === 'ai_unavailable' && $gaveUp['uncertain'][0]['review_id'] === 4, 'exhausted retries go to PSWDO staff');
 // AICS AI checked it but wants a person to confirm a detail: PSWDO staff do that, not the admin.
 $staff = $d([$doc('needs_staff_review', 0, 8), $doc('likely_valid')]);
 gate_assert($staff['state'] === 'released' && $staff['reason'] === 'staff_review' && $staff['uncertain'][0]['review_id'] === 8, 'staff review goes to PSWDO');
 gate_assert($d([$doc('needs_staff_review'), $doc('processing')])['state'] === 'pending', 'staff review waits for the other checks');
-foreach ([[$doc('failed')], [$doc('failed', 3)], [$doc('processing')]] as $docs) {
-    gate_assert($d($docs)['state'] !== 'released', 'nothing unchecked reaches PSWDO');
+foreach ([[$doc('failed')], [$doc('processing')]] as $docs) {
+    gate_assert($d($docs)['state'] !== 'released', 'nothing reaches PSWDO before its retries are used');
 }
 // A local-only result means the AICS AI step did not run: retry it instead of trusting OCR alone.
 foreach (['likely_valid', 'needs_reupload', 'flagged_inconsistency', 'needs_staff_review'] as $status) {
     $local = $d([$doc($status, 1, 5, true)]);
     gate_assert($local['state'] === 'pending' && $local['reason'] === 'ai_failed' && $local['retry'][0]['review_id'] === 5, "local-only {$status} is retried");
     $localDone = $d([$doc($status, 3, 5, true)]);
-    gate_assert($localDone['state'] === 'admin_review' && $localDone['reason'] === 'ai_unavailable', "local-only {$status} goes to admin after retries");
+    gate_assert($localDone['state'] === 'released' && $localDone['reason'] === 'ai_unavailable', "local-only {$status} goes to PSWDO after retries");
 }
 $unclear = $d([$doc('needs_staff_review', 0, 6) + ['unclear' => true], $doc('likely_valid')]);
 gate_assert($unclear['state'] === 'held' && $unclear['blocking'][0]['review_id'] === 6, 'a document AICS AI found only blurry or incomplete goes back to the applicant');

@@ -29,7 +29,7 @@ It runs locally on **XAMPP** (Apache + PHP + MySQL), with an optional **Python w
 |---|---|---|---|
 | **Applicant** | `Applicants/login.php` | Members of the public | Sign up with phone OTP (email optional), complete a profile, file an AICS request, upload requirements, track status (including AICS AI re-upload requests and the expected processing time), read notifications, cancel or edit pending requests, chat with the AICS Guide |
 | **PSWDO** | `Pswdo/login.php` | PSWDO personnel | Only requests that passed the AICS AI check. Pre-screening queue, request management, AI document verdicts, duplicate/repeat-claim checks, smart prioritization (urgent medical cases, PWD / senior citizen), status decisions, release scheduling, printable reports and GIS forms, map analytics, SMS notices |
-| **Admin** | `ADMIN/login.php` | System administrators | Create and manage staff accounts, account status (active / disabled / locked / banned), AICS AI Screening (requests the AI could not confirm or check, AI service alerts, 7-day log), security and audit logs, overview dashboard, database backups and maintenance |
+| **Admin** | `ADMIN/login.php` | System administrators | Create and manage staff accounts, account status (active / disabled / locked / banned), security and audit logs, overview dashboard, database backups and maintenance |
 
 Assistance types supported: **Medical**, **Burial**, **Victim of Disaster**, **Special Cases**, and **Persons Affected by High Inflation Rate**. The required documents for each type are seeded by the database schema.
 
@@ -243,14 +243,14 @@ Add `--dry-run` to print IDs and statuses without writing results. Per-launch lo
 
 ### AICS AI submission gate
 
-PSWDO only receives requests whose documents passed the AICS AI check:
+PSWDO only receives requests after the AICS AI check finishes:
 
 | AI result | Where the request goes |
 |---|---|
 | Every document valid | **PSWDO**. The applicant is told the expected processing time from Smart Priority: 1 office day (urgent), 1–2 office days (high: senior citizen / PWD medical), 1–3 office days (standard). Office days are Monday to Thursday, so a request released on Thursday (or Friday to Sunday) is processed from Monday |
 | Blurry, cut off, wrong or edited document | **Back to the applicant** with the document and reason. Re-uploading starts a new check automatically. A photo the AI found only hard to read also goes back to the applicant |
-| AI not sure whether the details match or were changed | **Admin** (AICS AI Screening page): release to PSWDO or ask for a re-upload |
-| AI failed, stalled, or only local OCR ran | Retried automatically with waits of 1, 5, 15 and 30 minutes, then **Admin** with a warning. Never PSWDO |
+| AI not sure whether the details match or were changed | **PSWDO**. Staff confirm the details the AI marked for review |
+| AI failed, stalled, or only local OCR ran | Retried automatically with waits of 1, 5, 15 and 30 minutes, then **PSWDO**. Staff check the documents by hand |
 
 The applicant always sees the same priority as PSWDO. When an edit or a new document changes the AICS AI urgency result, `tools/smart-priority-refresh.php` analyses the request again, updates both sides, tells the applicant the new priority and expected time, and counts the office days again from that change. While the edited request is checked again, both sides keep the last priority.
 
@@ -267,7 +267,6 @@ C:\xampp\php\php.exe tools\ai-gate-sync.php --health   # AI health summary
 | `AICS_AI_WORKER_HEARTBEAT_MINUTES` | `10` | A worker silent this long no longer holds a slot |
 | `AICS_AI_GATE_SCHEDULER` | `1` in the Docker image | Set when a scheduler runs `ai-gate-sync.php`; PSWDO page loads then skip the gate pass |
 | `AICS_AI_GATE_MAX_RETRIES` | `4` | Automatic retries per document before the admin decides |
-| `AICS_AI_GATE_ALERT_MINUTES` | `30` | Waiting time before the admin page warns |
 | `AICS_ETA_URGENT_DAYS` / `AICS_ETA_HIGH_DAYS` / `AICS_ETA_STANDARD_DAYS` | `1` / `2` / `3` | Most office days (Monday to Thursday) shown to applicants and PSWDO as the expected processing time |
 | `AICS_PHP_EXECUTABLE` | (unset) | PHP CLI for the worker to run the gate after each check, e.g. `C:\xampp\php\php.exe` |
 
@@ -370,7 +369,7 @@ The optional ADCD-Net tamper model is not deployed (its weights are too large fo
 | Emails not delivered | Use a Gmail **App Password**, not your normal password, or set `MAIL_DRIVER=simulate` to write emails to `storage/emails/` |
 | AI card says "Local OCR only" | Gemini key missing, rate-limited, or timed out. The review still completes. Check `aics-ai.env` and run the probe |
 | AI review stuck "processing" | Check `AICS_PYTHON_EXECUTABLE` is a full path to `python.exe` and look in `ai_processor/logs/`. Stale jobs time out after `AICS_AI_STALE_MINUTES` (default 30) and are retried automatically |
-| New requests don't appear in PSWDO | They are still being checked, were sent back to the applicant, or wait for the admin. Open **Admin → AICS AI Screening**; run `php tools/ai-gate-sync.php --health` |
+| New requests don't appear in PSWDO | They are still being checked or were sent back to the applicant. Run `php tools/ai-gate-sync.php --health` |
 | PDF uploads fail OCR | Install Poppler and set `AICS_POPPLER_PATH` |
 
 ---
