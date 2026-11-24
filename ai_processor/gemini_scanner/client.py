@@ -78,16 +78,21 @@ class GeminiScannerClient:
         return list(dict.fromkeys(model for model in models if _MODEL_PATTERN.fullmatch(str(model))))
 
     def _body(self, request_text: str, image_data_urls: list[str], instruction: str | None = None,
-              schema: dict | None = None) -> bytes:
+              schema: dict | None = None, plain: bool = False) -> bytes:
+        schema = schema or response_schema()
+        if plain:
+            # Gemini's JSON mode can return 503 "high demand" while plain requests still succeed.
+            request_text += ('\n\nReturn only one JSON object, no markdown, matching this JSON schema:\n'
+                             + json.dumps(schema, ensure_ascii=False, separators=(',', ':')))
         parts = [{'text': request_text}, *(_inline_part(url) for url in image_data_urls)]
+        config = {'temperature': 0}
+        if not plain:
+            config['responseMimeType'] = 'application/json'
+            config['responseSchema'] = _without_max_items(_gemini_response_schema(schema))
         body = {
             'systemInstruction': {'parts': [{'text': instruction or SYSTEM_INSTRUCTION}]},
             'contents': [{'role': 'user', 'parts': parts}],
-            'generationConfig': {
-                'temperature': 0,
-                'responseMimeType': 'application/json',
-                'responseSchema': _without_max_items(_gemini_response_schema(schema or response_schema())),
-            },
+            'generationConfig': config,
         }
         return json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 
@@ -98,18 +103,23 @@ class GeminiScannerClient:
         started = time.monotonic()
         try:
             body = self._body(request_text, image_data_urls, instruction, schema)
+            plain_body = self._body(request_text, image_data_urls, instruction, schema, plain=True)
         except ValueError:
             return _unavailable('GEMINI_IMAGE_INVALID', 0, started)
         timeout = max(5.0, float(self.settings.gemini_timeout_seconds))
         attempts, code, model = 0, 'GEMINI_UNAVAILABLE', ''
+        plain = False
         models = self._models()
         for index, model in enumerate(models):
             # A brief connection failure after a slow primary-model timeout
             # should not discard an otherwise recoverable document check.
             max_attempts = 2 if index == len(models) - 1 else 1
-            for retry in range(max_attempts):
+            retry = 0
+            while retry < max_attempts:
                 attempts += 1
-                request = Request(GEMINI_BASE_URL + model + ':generateContent', data=body, method='POST', headers={
+                switched_to_plain = False
+                request = Request(GEMINI_BASE_URL + model + ':generateContent', data=plain_body if plain else body,
+                                  method='POST', headers={
                     'Content-Type': 'application/json', 'Accept': 'application/json',
                     'x-goog-api-key': self.settings.gemini_image_api_key,
                 })
@@ -120,7 +130,8 @@ class GeminiScannerClient:
                         raw = response.read(_MAX_RESPONSE_BYTES + 1)
                     if len(raw) > _MAX_RESPONSE_BYTES:
                         raise ValueError('response too large')
-                    scan = (normalizer or normalize_scan)(json.loads(_response_text(raw)), page_count=page_count)
+                    text = re.sub(r'^```(?:json)?\s*|\s*```$', '', _response_text(raw).strip())
+                    scan = (normalizer or normalize_scan)(json.loads(text), page_count=page_count)
                     elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
                     logger.info('Gemini scan completed model=%s attempts=%s elapsed_ms=%s pages=%s',
                                 model, attempts, elapsed_ms, page_count)
@@ -137,8 +148,11 @@ class GeminiScannerClient:
                         code = 'GEMINI_RATE_LIMITED'
                     else:
                         code, retry_same_model = 'GEMINI_UNAVAILABLE', True
+                        # First 5xx or timeout: retry this model once in plain mode, not counted as a retry.
+                        switched_to_plain, plain = not plain, True
                 except (TimeoutError, socket.timeout):
                     code = 'GEMINI_TIMEOUT'
+                    switched_to_plain, plain = not plain, True
                 except PermissionError:
                     code = 'GEMINI_BLOCKED'
                 except (URLError, ConnectionError):
@@ -146,7 +160,10 @@ class GeminiScannerClient:
                 except (ValueError, KeyError, IndexError, TypeError, UnicodeError, AttributeError):
                     code = 'GEMINI_INVALID_RESPONSE'
                 logger.warning('Gemini scan attempt failed model=%s code=%s', model, code)
-                if not retry_same_model or retry == max_attempts - 1:
+                if switched_to_plain:
+                    continue
+                retry += 1
+                if not retry_same_model or retry >= max_attempts:
                     break
             if not retry_next_model:
                 break

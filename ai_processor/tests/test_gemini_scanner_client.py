@@ -135,6 +135,26 @@ class GeminiClientTests(unittest.TestCase):
         self.assertEqual(result['model'], 'gemini-2.5-flash-lite')
         self.assertEqual(result['attempts'], 3)
 
+    def test_overloaded_json_mode_retries_same_model_in_plain_mode(self):
+        fenced = json.dumps({'candidates': [{'content': {'parts': [{'text': '```json\n' + json.dumps(_scan_json()) + '\n```'}]}}]}).encode('utf-8')
+        for failure in (_http(503), TimeoutError()):
+            with self.subTest(failure=type(failure).__name__):
+                opener = FakeOpener(failure, fenced)
+                result = GeminiScannerClient(_settings(), opener=opener).scan('{}', ['data:image/jpeg;base64,QUJD'], 1)
+                self.assertEqual(result['status'], 'completed')
+                self.assertEqual((result['model'], result['attempts']), ('gemini-2.5-flash', 2))
+                self.assertEqual(result['scan']['document_type'], 'death_cert')
+                plain = json.loads(opener.requests[1][0].data)
+                self.assertEqual(plain['generationConfig'], {'temperature': 0})
+                self.assertIn('JSON schema', plain['contents'][0]['parts'][0]['text'])
+                self.assertEqual(plain['contents'][0]['parts'][1]['inline_data']['data'], 'QUJD')
+
+    def test_persistent_server_errors_end_unavailable(self):
+        opener = FakeOpener(*[_http(503)] * 4)
+        result = GeminiScannerClient(_settings(), opener=opener).scan('{}', ['data:image/jpeg;base64,QUJD'], 1)
+        self.assertEqual((result['error_code'], result['attempts']), ('GEMINI_UNAVAILABLE', 4))
+        self.assertEqual(opener.outcomes, [])
+
     def test_error_codes(self):
         cases = [(_http(403), 'GEMINI_AUTH_FAILED'), (_http(400), 'GEMINI_BAD_REQUEST'),
                  (URLError('down'), 'GEMINI_UNAVAILABLE'), (TimeoutError(), 'GEMINI_TIMEOUT'),
