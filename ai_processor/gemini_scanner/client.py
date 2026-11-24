@@ -97,9 +97,10 @@ class GeminiScannerClient:
         return json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 
     def scan(self, request_text: str, image_data_urls: list[str], page_count: int, *, instruction: str | None = None,
-             schema: dict | None = None, normalizer=None) -> dict:
+             schema: dict | None = None, normalizer=None, budget_seconds: float | None = None) -> dict:
         """Default: the document scanner. instruction/schema/normalizer let other
-        AICS AI checks (e.g. the sign-up ID check) reuse the same transport."""
+        AICS AI checks (e.g. the sign-up ID check) reuse the same transport.
+        budget_seconds caps the total time of all attempts for a caller that waits."""
         started = time.monotonic()
         try:
             body = self._body(request_text, image_data_urls, instruction, schema)
@@ -116,6 +117,11 @@ class GeminiScannerClient:
             max_attempts = 2 if index == len(models) - 1 else 1
             retry = 0
             while retry < max_attempts:
+                attempt_timeout = timeout
+                if budget_seconds is not None:
+                    attempt_timeout = min(timeout, budget_seconds - (time.monotonic() - started))
+                    if attempt_timeout < 5.0:
+                        return _unavailable(code, attempts, started, model)
                 attempts += 1
                 switched_to_plain = False
                 request = Request(GEMINI_BASE_URL + model + ':generateContent', data=plain_body if plain else body,
@@ -126,7 +132,7 @@ class GeminiScannerClient:
                 retry_next_model = True
                 retry_same_model = False
                 try:
-                    with self.opener(request, timeout=timeout) as response:
+                    with self.opener(request, timeout=attempt_timeout) as response:
                         raw = response.read(_MAX_RESPONSE_BYTES + 1)
                     if len(raw) > _MAX_RESPONSE_BYTES:
                         raise ValueError('response too large')

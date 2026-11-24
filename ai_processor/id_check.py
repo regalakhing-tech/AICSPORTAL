@@ -102,6 +102,7 @@ NON_ID_PAPERS = re.compile(r'\b(certificate|certification|medical abstract|presc
 READABILITY = ('clear', 'partly', 'unreadable')
 LOCAL_CHECK_MAX_EDGE = 1600     # phone photos are ~4000 px; OCR on them took 38 s per side
 LOCAL_CHECK_TIMEOUT = 30        # seconds; a slow optional check never blocks sign-up
+AI_BUDGET_SECONDS = 60          # all AICS AI attempts; PHP stops the check at 75 s
 
 INSTRUCTION = """You inspect two uploaded photos for applicant registration in Antique, Philippines.
 Image 1 is intended as the front and image 2 as the back. Never assume either is an ID.
@@ -431,7 +432,8 @@ def check_id(settings, front: Path, back: Path, client=None, local_checks=None) 
     provider = client or GeminiScannerClient(settings)
     with ThreadPoolExecutor(max_workers=1) as pool:
         local_future = pool.submit(run_local, paths)  # runs while AICS AI reads the ID
-        reading = provider.scan(request, urls, 2, instruction=INSTRUCTION, schema=response_schema(), normalizer=normalize_reading)
+        reading = provider.scan(request, urls, 2, instruction=INSTRUCTION, schema=response_schema(), normalizer=normalize_reading,
+                                budget_seconds=AI_BUDGET_SECONDS)
         try:
             local = local_future.result(timeout=LOCAL_CHECK_TIMEOUT)
         except Exception:

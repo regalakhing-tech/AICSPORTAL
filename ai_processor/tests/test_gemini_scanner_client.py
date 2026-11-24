@@ -2,6 +2,7 @@ import io
 import json
 import tempfile
 import unittest
+import unittest.mock
 from dataclasses import replace
 from email.message import Message
 from pathlib import Path
@@ -154,6 +155,15 @@ class GeminiClientTests(unittest.TestCase):
         result = GeminiScannerClient(_settings(), opener=opener).scan('{}', ['data:image/jpeg;base64,QUJD'], 1)
         self.assertEqual((result['error_code'], result['attempts']), ('GEMINI_UNAVAILABLE', 4))
         self.assertEqual(opener.outcomes, [])
+
+    def test_budget_caps_each_attempt_and_stops_retrying(self):
+        clock = iter([0.0, 0.0, 45.0, 58.0, 58.0])
+        opener = FakeOpener(TimeoutError(), TimeoutError(), _ok())
+        with unittest.mock.patch('ai_processor.gemini_scanner.client.time.monotonic', lambda: next(clock)):
+            result = GeminiScannerClient(_settings(gemini_timeout_seconds=45), opener=opener).scan(
+                '{}', ['data:image/jpeg;base64,QUJD'], 1, budget_seconds=60)
+        self.assertEqual([timeout for _, timeout in opener.requests], [45, 15])
+        self.assertEqual((result['error_code'], result['attempts']), ('GEMINI_TIMEOUT', 2))
 
     def test_error_codes(self):
         cases = [(_http(403), 'GEMINI_AUTH_FAILED'), (_http(400), 'GEMINI_BAD_REQUEST'),

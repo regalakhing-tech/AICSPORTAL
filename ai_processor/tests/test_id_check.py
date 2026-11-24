@@ -36,9 +36,10 @@ class FakeClient:
     def __init__(self, raw=None, status='completed'):
         self.raw, self.status, self.calls = raw, status, []
 
-    def scan(self, request_text, image_data_urls, page_count, *, instruction=None, schema=None, normalizer=None):
+    def scan(self, request_text, image_data_urls, page_count, *, instruction=None, schema=None, normalizer=None,
+             budget_seconds=None):
         self.calls.append({'request': json.loads(request_text), 'images': len(image_data_urls),
-                           'instruction': instruction, 'schema': schema})
+                           'instruction': instruction, 'schema': schema, 'budget_seconds': budget_seconds})
         if self.status != 'completed':
             return {'status': 'unavailable', 'error_code': 'GEMINI_TIMEOUT'}
         return {'status': 'completed', 'model': 'test-model', 'elapsed_ms': 10, 'scan': normalizer(self.raw, page_count)}
@@ -248,6 +249,7 @@ class CheckIdTests(unittest.TestCase):
         self.assertEqual(result['decision'], 'ok')
         self.assertEqual(client.calls[0]['images'], 2)
         self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0]['budget_seconds'], id_check.AI_BUDGET_SECONDS)
         self.assertIn('last_name', json.dumps(client.calls[0]['schema']))
         self.assertIn('today', client.calls[0]['request'])
         self.assertNotIn('id_number', json.dumps(result))
