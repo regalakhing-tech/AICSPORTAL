@@ -12,11 +12,12 @@ if (($argv[1] ?? '') === 'submit') {
         'first_name' => 'Juan', 'middle_name' => '', 'last_name' => 'Dela Cruz',
         'date_of_birth' => '1975-03-12', 'contact_number' => '09123456789',
         'password' => 'ValidPassword2026', 'confirm_password' => 'ValidPassword2026',
-        'signup_attempt_id' => $attempt, 'ajax' => '1',
+        'signup_attempt_id' => $attempt, 'ajax' => '1', 'otp_code' => '123456',
         'is_supported_id' => 'true', 'decision' => 'ok',
     ];
     require_once __DIR__ . '/../Applicants/php_files/auth-common.php';
     aics_start_session();
+    aics_signup_otp_store_attempt($_SESSION, $attempt, '09123456789', '123456', time(), 300);
     $_SESSION['aics_signup_id'][$attempt] = ['result' => [
         'status' => 'completed', 'decision' => 'ok', 'document_detected' => true,
         'is_identification_card' => true, 'is_supported_id' => true,

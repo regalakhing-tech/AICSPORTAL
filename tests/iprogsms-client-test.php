@@ -36,6 +36,29 @@ sms_test_assert($accepted === ['provider' => 'iprogsms', 'status' => 'queued', '
 $stringStatus = aics_sms_parse_response(202, '{"status":"200","message_id":"iSms-string-status"}');
 sms_test_assert($stringStatus['message_id'] === 'iSms-string-status', 'A numeric-string API status was rejected.');
 
+foreach (['{"status":200}', '<html>Proxy error</html>'] as $body) {
+    try {
+        aics_sms_parse_response(200, $body);
+        throw new LogicException('Expected an ambiguous send to be unconfirmed.');
+    } catch (AicsSmsUnconfirmedException) {
+        // Signup must retain the code when the provider may have queued it.
+    }
+}
+foreach ([408, 502, 503, 504] as $httpStatus) {
+    try {
+        aics_sms_parse_response($httpStatus, '<html>Gateway error</html>');
+        throw new LogicException('Expected a gateway timeout to be unconfirmed.');
+    } catch (AicsSmsUnconfirmedException) {
+        // A gateway error can arrive after the provider accepted the SMS.
+    }
+}
+try {
+    aics_sms_parse_response(200, '{"status":"error","message":"Insufficient credits"}');
+    throw new LogicException('Expected a definite rejection.');
+} catch (RuntimeException $error) {
+    sms_test_assert(!$error instanceof AicsSmsUnconfirmedException, 'A definite rejection was treated as a possible queued send.');
+}
+
 foreach ([
     [200, '{"status":500,"message":"Invalid Token"}'],
     [200, '{"status":"error","message":"Insufficient credits"}'],
@@ -66,7 +89,7 @@ try {
     sms_test_assert(substr_count($error->getMessage(), 'é') === 400, 'A provider error was not bounded to 400 characters.');
 }
 
-foreach (['../Applicants/php_files/auth-send-otp.php', '../Applicants/php_files/auth-password-reset-common.php', '../Pswdo/php_files/pswdo-data-lib.php'] as $file) {
+foreach (['../Applicants/php_files/signup-otp-service.php', '../Applicants/php_files/auth-password-reset-common.php', '../Pswdo/php_files/pswdo-data-lib.php'] as $file) {
     $source = file_get_contents(__DIR__ . '/' . $file);
     sms_test_assert(str_contains($source, 'aics_sms_send('), 'An SMS caller still bypasses the shared client.');
     sms_test_assert(!str_contains(strtolower($source), 'philsms'), 'A caller still contains the retired PhilSMS transport.');

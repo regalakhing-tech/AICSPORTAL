@@ -53,19 +53,10 @@ if ($password !== $confirmPassword) {
 
 aics_start_session();
 aics_signup_otp_migrate_legacy_attempt($_SESSION);
-$submittedOtp = preg_replace('/\D/', '', (string) ($_POST['otp_code'] ?? ''));
-$otpAttempt = aics_signup_otp_attempt($_SESSION, $attemptId, $contactNumber);
-if ($otpAttempt !== null) {
-    $expectedOtp = $otpAttempt['code'];
-    $otpExpiry = $otpAttempt['expires_at'];
-    $now = time();
-
-    if ($now > $otpExpiry) {
-        aics_redirect_with_message('../login.php', 'otp_expired', 'register');
-    }
-    if ($submittedOtp === '' || $submittedOtp !== $expectedOtp) {
-        aics_redirect_with_message('../login.php', 'invalid_otp', 'register');
-    }
+$submittedOtp = trim((string) ($_POST['otp_code'] ?? ''));
+$otpStatus = aics_signup_otp_verify($_SESSION, $attemptId, $contactNumber, $submittedOtp, time());
+if ($otpStatus !== 'valid') {
+    aics_redirect_with_message('../login.php', $otpStatus, 'register');
 }
 
 // Step 1 of sign-up: the valid ID read by AICS AI must belong to this person.

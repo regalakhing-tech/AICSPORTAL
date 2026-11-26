@@ -964,6 +964,28 @@ a {
   line-height: 1.4;
 }
 
+.signup-otp-recipient {
+  margin: 0 0 10px;
+  color: var(--text, #0f172a);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.signup-otp-status {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f1f7fb;
+  line-height: 1.5;
+}
+
+.signup-otp-status[data-state="error"] { background: #fff1f2; }
+.signup-otp-status[data-state="warning"] { background: #fffbeb; }
+.signup-otp-status > span { align-items: flex-start; }
+.signup-otp-status i { margin-top: 3px; flex-shrink: 0; }
+.signup-otp-status .otp-note-detail { display: block; margin-top: 3px; font-weight: 400; }
+
 .otp-error-note {
   color: #dc2626;
   font-weight: 500;

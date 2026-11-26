@@ -288,7 +288,30 @@ function aics_signup_otp_store_attempt(
         'code' => trim($code),
         'sent_at' => $sentAt,
         'expires_at' => $sentAt + max(0, $ttlSeconds),
+        'failures' => 0,
     ];
+}
+
+/** @param array{code:string,expires_at:int}|null $attempt */
+function aics_signup_otp_status(?array $attempt, string $submittedCode, int $now): string
+{
+    if ($attempt === null) return 'otp_required';
+    if ((int) ($attempt['expires_at'] ?? 0) <= $now) return 'otp_expired';
+    $expected = (string) ($attempt['code'] ?? '');
+    if (!preg_match('/^\d{6}$/D', $expected) || !preg_match('/^\d{6}$/D', $submittedCode)) return 'invalid_otp';
+    return hash_equals($expected, $submittedCode) ? 'valid' : 'invalid_otp';
+}
+
+function aics_signup_otp_verify(array &$session, string $attemptId, string $phone, string $code, int $now): string
+{
+    $attempt = aics_signup_otp_attempt($session, $attemptId, $phone);
+    $status = aics_signup_otp_status($attempt, $code, $now);
+    if ($attempt === null || $status === 'otp_expired') return $status;
+    $canonicalAttempt = aics_normalize_signup_attempt_id($attemptId);
+    $saved = &$session['aics_signup_otp_attempts'][$canonicalAttempt][$attempt['phone']];
+    if ((int) ($saved['failures'] ?? 0) >= 5) return 'otp_locked';
+    if ($status !== 'valid') $saved['failures'] = (int) ($saved['failures'] ?? 0) + 1;
+    return $status;
 }
 
 function aics_signup_otp_cooldown_remaining(

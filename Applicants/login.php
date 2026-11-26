@@ -464,6 +464,7 @@
                     <!-- OTP Code -->
                     <div class="input-group signup-field-full">
                       <label for="register-otp">OTP Code</label>
+                      <p id="register-otp-recipient" class="signup-otp-recipient" aria-live="polite">Check your mobile number in Step 1 before requesting a code.</p>
                       <div class="signup-otp-controls">
                         <div class="input-wrapper">
                           <i class="fas fa-shield-halved input-icon" aria-hidden="true"></i>
@@ -477,6 +478,7 @@
                             maxlength="6"
                             data-digits-only
                             autocomplete="one-time-code"
+                            required
                             aria-describedby="register-otp-note"
                           />
                         </div>
@@ -485,7 +487,7 @@
                           <span id="otp-btn-text">SEND OTP</span>
                         </button>
                       </div>
-                      <small id="register-otp-note" class="signup-field-note">Click "SEND OTP" to receive a verification code on your mobile number.</small>
+                      <small id="register-otp-note" class="signup-field-note signup-otp-status" role="status" aria-live="polite">Request a six-digit code. It stays valid for 5 minutes; you can resend after 60 seconds.</small>
                     </div>
 
                     <!-- Password -->

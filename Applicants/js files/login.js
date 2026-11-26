@@ -99,6 +99,8 @@ function getAuthMessageMap() {
     id_name_mismatch: { type: 'error', text: 'Your name must match the name on your ID.' },
     id_birthdate_mismatch: { type: 'error', text: 'Your birth date must match the birth date on your ID.' },
     signup_failed: { type: 'error', text: 'Sign up failed. Please check your information and try again.' },
+    otp_locked: { type: 'error', text: 'Too many incorrect codes. Request a new OTP and enter the newest code from your SMS.' },
+    otp_required: { type: 'error', text: 'Request an OTP for this mobile number, then enter the six-digit code from your SMS.' },
     invalid_otp: { type: 'error', text: 'The entered OTP code is incorrect. Please check the code sent to your phone.' },
     otp_expired: { type: 'error', text: 'Your OTP code has expired. Please click "RESEND OTP" to get a new code.' },
     invalid_credentials: { type: 'error', text: 'Incorrect email, mobile number, or password.' },
@@ -409,6 +411,7 @@ function setSignupStep(step) {
     if (track) track.style.width = trackIndex < index ? '100%' : '0%';
   });
   if (step === 'id') refreshSignupIdCheck();
+  if (step === 2) syncOtpCooldownForCurrentPhone();
 }
 
 function handleSignupBack() {
@@ -424,7 +427,10 @@ function handleSignupBack() {
 let otpCooldownTimer = null;
 let otpCooldownPhone = '';
 let signupAttemptId = '';
+let otpSendInFlight = false;
 const OTP_COOLDOWN_STORAGE_PREFIX = 'aics_otp_attempt_cooldown:';
+const OTP_ATTEMPT_STORAGE_KEY = 'aics_signup_attempt_id';
+const otpSessionCache = new Map();
 
 function createSignupAttemptId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -445,7 +451,10 @@ function initializeSignupAttempt(attemptId = '') {
     otpCooldownTimer = null;
   }
   otpCooldownPhone = '';
-  signupAttemptId = attemptId || createSignupAttemptId();
+  const storedAttempt = readOtpSessionValue(OTP_ATTEMPT_STORAGE_KEY);
+  const reusableAttempt = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(storedAttempt) ? storedAttempt : '';
+  signupAttemptId = attemptId || reusableAttempt || createSignupAttemptId();
+  writeOtpSessionValue(OTP_ATTEMPT_STORAGE_KEY, signupAttemptId);
   const attemptInput = document.getElementById('signup-attempt-id');
   if (attemptInput instanceof HTMLInputElement) {
     attemptInput.value = signupAttemptId;
@@ -465,22 +474,37 @@ function otpCooldownStorageKey(attemptId, phone) {
   return attemptId && canonicalPhone ? `${OTP_COOLDOWN_STORAGE_PREFIX}${attemptId}:${canonicalPhone}` : '';
 }
 
+function readOtpSessionValue(key) {
+  try { return sessionStorage.getItem(key) || otpSessionCache.get(key) || ''; }
+  catch (_) { return otpSessionCache.get(key) || ''; }
+}
+
+function writeOtpSessionValue(key, value) {
+  otpSessionCache.set(key, value);
+  try { sessionStorage.setItem(key, value); } catch (_) { /* keep the in-memory state */ }
+}
+
+function removeOtpSessionValue(key) {
+  otpSessionCache.delete(key);
+  try { sessionStorage.removeItem(key); } catch (_) { /* storage may be blocked */ }
+}
+
 function setOtpCooldownForAttempt(attemptId, phone, expiryTimestamp) {
   const storageKey = otpCooldownStorageKey(attemptId, phone);
   if (!storageKey) return;
-  sessionStorage.setItem(storageKey, String(expiryTimestamp));
+  writeOtpSessionValue(storageKey, String(expiryTimestamp));
 }
 
 function getOtpCooldownForAttempt(attemptId, phone) {
   const storageKey = otpCooldownStorageKey(attemptId, phone);
   if (!storageKey) return 0;
-  const expiry = Number.parseInt(sessionStorage.getItem(storageKey) || '', 10);
+  const expiry = Number.parseInt(readOtpSessionValue(storageKey), 10);
   return Number.isFinite(expiry) ? expiry : 0;
 }
 
 function clearOtpCooldownForAttempt(attemptId, phone) {
   const storageKey = otpCooldownStorageKey(attemptId, phone);
-  if (storageKey) sessionStorage.removeItem(storageKey);
+  if (storageKey) removeOtpSessionValue(storageKey);
 }
 
 function formatCooldownTime(totalSeconds) {
@@ -489,13 +513,61 @@ function formatCooldownTime(totalSeconds) {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function formatOtpDestination(value) {
+  const phone = normalizeOtpPhone(value);
+  return phone ? `${phone.slice(0, 4)} ${phone.slice(4, 7)} ${phone.slice(7)}` : '';
+}
+
+function updateOtpDestination(value) {
+  const destination = document.getElementById('register-otp-recipient');
+  if (destination) destination.textContent = formatOtpDestination(value)
+    ? `Code destination: ${formatOtpDestination(value)}`
+    : 'Check your mobile number in Step 1 before requesting a code.';
+}
+
+function setOtpNote(state, message, detail = '') {
+  const note = document.getElementById('register-otp-note');
+  if (!note) return;
+  const styles = {
+    sending: ['otp-sending-note', 'fas fa-spinner fa-spin'],
+    queued: ['otp-success-note', 'fas fa-paper-plane'],
+    warning: ['otp-warning-note', 'fas fa-clock'],
+    error: ['otp-error-note', 'fas fa-circle-exclamation'],
+    ready: ['otp-success-note', 'fas fa-circle-info'],
+  };
+  const [className, iconName] = styles[state] || styles.ready;
+  const row = document.createElement('span');
+  row.className = className;
+  const icon = document.createElement('i');
+  icon.className = iconName;
+  icon.setAttribute('aria-hidden', 'true');
+  const copy = document.createElement('span');
+  const title = document.createElement('span');
+  title.textContent = message;
+  copy.append(title);
+  if (detail) {
+    const description = document.createElement('span');
+    description.className = 'otp-note-detail';
+    description.textContent = detail;
+    copy.append(description);
+  }
+  row.append(icon, copy);
+  note.replaceChildren(row);
+  note.dataset.state = state;
+  note.setAttribute('role', state === 'error' ? 'alert' : 'status');
+}
+
 function updateOtpButtonCooldown(remainingSeconds, readyLabel = 'RESEND OTP') {
   const btn = document.getElementById('btn-send-otp');
   const btnText = document.getElementById('otp-btn-text');
   const btnIcon = document.getElementById('otp-btn-icon');
   if (!btn) return;
-
-  if (remainingSeconds > 0) {
+  btn.setAttribute('aria-busy', String(otpSendInFlight));
+  if (otpSendInFlight) {
+    btn.disabled = true;
+    if (btnIcon) btnIcon.className = 'fas fa-spinner fa-spin';
+    if (btnText) btnText.textContent = 'REQUESTING...';
+  } else if (remainingSeconds > 0) {
     btn.disabled = true;
     btn.classList.add('is-cooldown');
     if (btnIcon) btnIcon.className = 'fas fa-clock';
@@ -509,12 +581,9 @@ function updateOtpButtonCooldown(remainingSeconds, readyLabel = 'RESEND OTP') {
 }
 
 function startOtpCooldown(attemptId, phone, expiryTimestamp) {
-  if (otpCooldownTimer) {
-    clearInterval(otpCooldownTimer);
-    otpCooldownTimer = null;
-  }
+  if (otpCooldownTimer) clearInterval(otpCooldownTimer);
+  otpCooldownTimer = null;
   otpCooldownPhone = normalizeOtpPhone(phone);
-
   const tick = () => {
     const phoneInput = document.getElementById('register-phone');
     const currentPhone = phoneInput instanceof HTMLInputElement ? normalizeOtpPhone(phoneInput.value) : '';
@@ -525,62 +594,47 @@ function startOtpCooldown(attemptId, phone, expiryTimestamp) {
       syncOtpCooldownForCurrentPhone();
       return;
     }
-
-    const now = Date.now();
-    const remaining = Math.max(0, Math.ceil((expiryTimestamp - now) / 1000));
+    const remaining = Math.max(0, Math.ceil((expiryTimestamp - Date.now()) / 1000));
     updateOtpButtonCooldown(remaining);
-
     if (remaining <= 0) {
       clearInterval(otpCooldownTimer);
       otpCooldownTimer = null;
       clearOtpCooldownForAttempt(attemptId, otpCooldownPhone);
       otpCooldownPhone = '';
-      const note = document.getElementById('register-otp-note');
-      if (note && note.dataset.expiredMessage !== 'true') {
-        note.innerHTML = '<span class="otp-expired-note"><i class="fas fa-info-circle"></i> OTP expired. You can request a new code.</span>';
-        note.dataset.expiredMessage = 'true';
-      }
+      setOtpNote('ready', 'You can request another code now.', 'If the SMS has not arrived, check the destination number before resending. Each code expires 5 minutes after it was requested.');
     }
   };
-
   tick();
   otpCooldownTimer = setInterval(tick, 1000);
 }
 
 function syncOtpCooldownForCurrentPhone() {
-  if (otpCooldownTimer) {
-    clearInterval(otpCooldownTimer);
-    otpCooldownTimer = null;
-  }
+  if (otpCooldownTimer) clearInterval(otpCooldownTimer);
+  otpCooldownTimer = null;
   otpCooldownPhone = '';
-
   const phoneInput = document.getElementById('register-phone');
-  const phoneVal = phoneInput instanceof HTMLInputElement ? phoneInput.value.trim() : '';
-  const canonicalPhone = normalizeOtpPhone(phoneVal);
-  const note = document.getElementById('register-otp-note');
-  const expiry = canonicalPhone ? getOtpCooldownForAttempt(signupAttemptId, canonicalPhone) : 0;
-
-  if (expiry > Date.now()) {
-    if (note) {
-      note.innerHTML = `<span class="otp-success-note"><i class="fas fa-check-circle"></i> Verification code sent to your phone (${phoneVal}). Please check your SMS.</span>`;
-    }
-    startOtpCooldown(signupAttemptId, canonicalPhone, expiry);
+  const phone = phoneInput instanceof HTMLInputElement ? normalizeOtpPhone(phoneInput.value) : '';
+  updateOtpDestination(phone);
+  if (otpSendInFlight) {
+    updateOtpButtonCooldown(0);
     return;
   }
-
-  if (expiry > 0) {
-    clearOtpCooldownForAttempt(signupAttemptId, canonicalPhone);
+  const expiry = phone ? getOtpCooldownForAttempt(signupAttemptId, phone) : 0;
+  if (expiry > Date.now()) {
+    setOtpNote('queued', 'Code requested. Check your SMS.', 'Delivery may take a moment. Use the newest code; it expires 5 minutes after the request.');
+    startOtpCooldown(signupAttemptId, phone, expiry);
+    return;
   }
+  if (expiry > 0) clearOtpCooldownForAttempt(signupAttemptId, phone);
   updateOtpButtonCooldown(0, 'SEND OTP');
-  if (note) {
-    note.innerHTML = 'Click "SEND OTP" to receive a verification code on your mobile number.';
-    delete note.dataset.expiredMessage;
-  }
+  setOtpNote('ready', 'Request a six-digit verification code.', 'Check the destination number first. You can request another code after 60 seconds.');
 }
 
 function checkExistingOtpCooldown() {
-  localStorage.removeItem('aics_last_otp_code');
-  localStorage.removeItem('aics_otp_cooldown_expiry');
+  try {
+    localStorage.removeItem('aics_last_otp_code');
+    localStorage.removeItem('aics_otp_cooldown_expiry');
+  } catch (_) { /* storage may be blocked */ }
   const otpInput = document.getElementById('register-otp');
   if (otpInput instanceof HTMLInputElement) otpInput.value = '';
   syncOtpCooldownForCurrentPhone();
@@ -588,85 +642,64 @@ function checkExistingOtpCooldown() {
 
 async function handleSendOtp() {
   const btn = document.getElementById('btn-send-otp');
-  const btnText = document.getElementById('otp-btn-text');
-  const btnIcon = document.getElementById('otp-btn-icon');
   const phoneInput = document.getElementById('register-phone');
-  const note = document.getElementById('register-otp-note');
   const otpInput = document.getElementById('register-otp');
-
-  if (btn && btn.disabled) return;
-
+  if (otpSendInFlight || (btn && btn.disabled)) return;
   const phoneVal = phoneInput instanceof HTMLInputElement ? phoneInput.value.trim() : '';
-  const phonePattern = /^(?:09\d{9}|(?:\+?63)9\d{9})$/;
-  if (!phonePattern.test(phoneVal)) {
-    if (note) {
-      note.innerHTML = '<span class="otp-error-note"><i class="fas fa-exclamation-triangle"></i> Please provide a valid mobile number in Step 1 first.</span>';
-    }
+  const phone = normalizeOtpPhone(phoneVal);
+  if (!/^(?:09\d{9}|(?:\+?63)9\d{9})$/.test(phoneVal)) {
+    setOtpNote('error', 'Enter a valid Philippine mobile number in Step 1.');
     setSignupStep(1);
     phoneInput?.focus();
     return;
   }
-
-  // Set loading state on button
-  if (btn) btn.disabled = true;
-  if (btnIcon) btnIcon.className = 'fas fa-spinner fa-spin';
-  if (btnText) btnText.textContent = 'SENDING...';
-  if (note) {
-    note.innerHTML = '<span class="otp-sending-note"><i class="fas fa-paper-plane fa-fade"></i> Sending verification code to ' + phoneVal + '...</span>';
-  }
-
+  const attemptId = signupAttemptId;
+  const isCurrentRequest = () => signupAttemptId === attemptId
+    && phoneInput instanceof HTMLInputElement && normalizeOtpPhone(phoneInput.value) === phone;
+  otpSendInFlight = true;
+  updateOtpDestination(phone);
+  updateOtpButtonCooldown(0);
+  setOtpNote('sending', `Requesting a code for ${formatOtpDestination(phone)}...`, 'Keep this page open while we submit your request.');
   try {
     const formData = new FormData();
     formData.append('contact_number', phoneVal);
-    formData.append('signup_attempt_id', signupAttemptId);
-
+    formData.append('signup_attempt_id', attemptId);
     const response = await fetch('php_files/auth-send-otp.php', {
-      method: 'POST',
-      body: formData,
-      credentials: 'same-origin'
+      method: 'POST', body: formData, credentials: 'same-origin',
     });
-
     const result = await response.json().catch(() => null);
-
-    if (response.ok && result && result.success) {
-      const cooldownSec = result.cooldown_seconds || 300; // 5 minutes = 300 seconds
-      const expiry = Date.now() + cooldownSec * 1000;
-      setOtpCooldownForAttempt(signupAttemptId, phoneVal, expiry);
-
-      if (note) {
-        note.innerHTML = `<span class="otp-success-note"><i class="fas fa-check-circle"></i> Verification code sent to your phone (<strong>${phoneVal}</strong>). Please check your SMS.</span>`;
-        delete note.dataset.expiredMessage;
-      }
-
-      showToast(`Verification code sent to ${phoneVal}. Please check your SMS.`, 'success', 'OTP Sent');
-
-      // Do NOT auto-populate the input field: user must read the code on their cellphone and type it in
-      if (otpInput instanceof HTMLInputElement) {
-        otpInput.value = '';
-        otpInput.focus();
-      }
-
-      startOtpCooldown(signupAttemptId, phoneVal, expiry);
-    } else if (result && result.error === 'cooldown_active') {
-      const remainingSec = result.remaining_seconds || 300;
-      const expiry = Date.now() + remainingSec * 1000;
-      setOtpCooldownForAttempt(signupAttemptId, phoneVal, expiry);
-      if (note) {
-        note.innerHTML = `<span class="otp-warning-note"><i class="fas fa-hourglass-half"></i> Please wait for the 5-minute cooldown before requesting a new code.</span>`;
-      }
-      showToast('Please wait for the 5-minute cooldown before requesting a new code.', 'warning', 'Cooldown Active');
-      startOtpCooldown(signupAttemptId, phoneVal, expiry);
+    if (response.ok && result && result.success && (result.sms_queued || result.sms_delivered)) {
+      const seconds = Math.max(1, Number(result.cooldown_seconds) || 60);
+      const expiry = Date.now() + seconds * 1000;
+      setOtpCooldownForAttempt(attemptId, phone, expiry);
+      if (!isCurrentRequest()) return;
+      setOtpNote('queued', 'Code requested. Check your SMS.', 'Delivery may take a moment. Use the newest code; it expires 5 minutes after the request.');
+      showToast(`Code requested for ${formatOtpDestination(phone)}. Check your SMS.`, 'success', 'Code requested');
+      if (otpInput instanceof HTMLInputElement) { otpInput.value = ''; otpInput.focus(); }
+      startOtpCooldown(attemptId, phone, expiry);
+    } else if (result && (result.error === 'cooldown_active' || result.error === 'sms_unconfirmed')) {
+      const seconds = Math.max(1, Number(result.remaining_seconds) || 60);
+      const expiry = Date.now() + seconds * 1000;
+      setOtpCooldownForAttempt(attemptId, phone, expiry);
+      if (!isCurrentRequest()) return;
+      setOtpNote('warning', result.error === 'sms_unconfirmed' ? result.message : `You can request another code in ${formatCooldownTime(seconds)}.`, 'Check your SMS before requesting another code. Each code is valid for 5 minutes.');
+      startOtpCooldown(attemptId, phone, expiry);
+    } else if (isCurrentRequest()) {
+      throw new Error((result && result.message) || 'We could not request your code. Please try again.');
+    }
+  } catch (error) {
+    if (isCurrentRequest()) {
+      setOtpNote('error', 'We could not request your code.', error.message || 'Check your connection and try again.');
+      showToast(error.message || 'We could not request your code. Please try again.', 'error', 'Code request failed');
+    }
+  } finally {
+    otpSendInFlight = false;
+    if (!isCurrentRequest()) {
+      syncOtpCooldownForCurrentPhone();
     } else {
-      throw new Error((result && result.message) || 'Failed to send SMS.');
+      const expiry = getOtpCooldownForAttempt(attemptId, phone);
+      updateOtpButtonCooldown(Math.max(0, Math.ceil((expiry - Date.now()) / 1000)), expiry > 0 ? 'RESEND OTP' : 'SEND OTP');
     }
-  } catch (err) {
-    if (btn) btn.disabled = false;
-    if (btnIcon) btnIcon.className = 'fas fa-paper-plane';
-    if (btnText) btnText.textContent = 'SEND OTP';
-    if (note) {
-      note.innerHTML = `<span class="otp-error-note"><i class="fas fa-exclamation-triangle"></i> ${err.message || 'Failed to send SMS. Please try again.'}</span>`;
-    }
-    showToast(err.message || 'Failed to send SMS. Please try again.', 'error');
   }
 }
 
@@ -1360,8 +1393,8 @@ function initSignupFormSubmit() {
     const passwordVal = passwordInput instanceof HTMLInputElement ? passwordInput.value : '';
     const confirmPasswordVal = confirmPasswordInput instanceof HTMLInputElement ? confirmPasswordInput.value : '';
 
-    if (!otpVal) {
-      showToast('Please enter the OTP verification code sent to your phone.', 'warning');
+    if (!/^\d{6}$/.test(otpVal)) {
+      showToast('Enter the six-digit verification code from your SMS.', 'warning');
       otpInput?.focus();
       return;
     }
@@ -1413,14 +1446,11 @@ function initSignupFormSubmit() {
         document.getElementById('register-birthdate-wrapper')?.classList.remove('has-error', 'has-success');
         document.getElementById('register-age-wrapper')?.classList.remove('has-error', 'has-success');
         clearOtpCooldownForAttempt(signupAttemptId, phoneVal);
-        initializeSignupAttempt();
+        initializeSignupAttempt(createSignupAttemptId());
         resetSignupId();
         setSignupStep(1);
         updateOtpButtonCooldown(0, 'SEND OTP');
-        const note = document.getElementById('register-otp-note');
-        if (note) {
-          note.innerHTML = 'Click "SEND OTP" to receive a verification code on your mobile number.';
-        }
+        syncOtpCooldownForCurrentPhone();
         setTimeout(() => {
           toggleAuth('login');
           const loginId = document.getElementById('login-identifier');
@@ -1461,7 +1491,7 @@ function initSignupFormSubmit() {
         } else if (authCode === 'invalid_name') {
           setSignupStep(1);
           firstName?.focus();
-        } else if (authCode === 'invalid_otp' || authCode === 'otp_expired') {
+        } else if (authCode === 'otp_locked' || authCode === 'otp_required' || authCode === 'invalid_otp' || authCode === 'otp_expired') {
           otpInput?.focus();
         } else if (authCode === 'weak_password' || authCode === 'password_mismatch') {
           passwordInput?.focus();

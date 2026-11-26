@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 $endpoint = __DIR__ . '/../Applicants/php_files/auth-send-otp.php';
-if (!str_contains(file_get_contents($endpoint), 'aics_sms_send(')) {
+if (!str_contains(file_get_contents($endpoint), 'aics_signup_otp_request(')) {
     throw new RuntimeException('Signup OTP has not been migrated to the shared SMS client.');
 }
 define('AICS_IPROGSMS_API_TOKEN', '');

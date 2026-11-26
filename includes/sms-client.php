@@ -3,6 +3,14 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../config/database.php';
 
+class AicsSmsUnconfirmedException extends RuntimeException {}
+
+function aics_sms_transport_error(int $errorCode, int $requestSize): RuntimeException
+{
+    if ($requestSize <= 0) return new RuntimeException('iProgSMS connection failed (cURL ' . $errorCode . ').');
+    return new AicsSmsUnconfirmedException('iProgSMS could not confirm the send (cURL ' . $errorCode . ').');
+}
+
 function aics_sms_normalize_phone(string $phone): string
 {
     $phone = preg_replace('/[\s()-]+/', '', trim($phone)) ?? '';
@@ -47,6 +55,9 @@ function aics_sms_parse_response(int $httpStatus, string $body): array
         $detail = 'Queue submission was not confirmed. Check provider history before retrying.';
     }
     preg_match('/^.{0,400}/us', $detail, $excerpt);
+    if ($httpStatus >= 500 || $httpStatus === 408 || ($httpStatus >= 200 && $httpStatus < 300 && (in_array($status, [200, '200', 'success'], true) || !is_array($response) || $status === null))) {
+        throw new AicsSmsUnconfirmedException('iProgSMS queue submission was not confirmed.');
+    }
     throw new RuntimeException('iProgSMS sending failed: ' . ($excerpt[0] ?? 'Request rejected.'));
 }
 
@@ -72,7 +83,9 @@ function aics_sms_send(string $phone, string $message): array
     ]);
     $body = curl_exec($curl);
     $httpStatus = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    $requestSize = (int) curl_getinfo($curl, CURLINFO_REQUEST_SIZE);
+    $errorCode = curl_errno($curl);
     curl_close($curl);
-    if ($body === false) throw new RuntimeException('iProgSMS could not confirm the send. Check provider history before retrying.');
+    if ($body === false) throw aics_sms_transport_error($errorCode, $requestSize);
     return aics_sms_parse_response($httpStatus, (string) $body);
 }
