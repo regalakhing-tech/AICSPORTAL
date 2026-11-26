@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/pswdo-common.php';
+require_once __DIR__ . '/../../includes/sms-client.php';
 require_once __DIR__ . '/../../includes/ai-submission-gate.php';
 require_once __DIR__ . '/../../includes/duplicate-detection.php';
 require_once __DIR__ . '/release-document-progress.php';
@@ -3000,7 +3001,7 @@ function pswdo_send_sms_to_applicant_action(
     }
     $finalMessage = pswdo_sms_with_greeting($finalMessage);
 
-    $providerResult = pswdo_send_sms_via_philsms($recipient, $finalMessage);
+    $providerResult = aics_sms_send($recipient, $finalMessage);
     $stage = match ($decision) {
         'screening_passed' => 'Screening Complete SMS',
         'incomplete_requirements' => 'Incomplete Requirements SMS',
@@ -3196,7 +3197,7 @@ function pswdo_send_mass_release_schedule_sms_action(
             ? pswdo_apply_release_schedule_sms_tokens($messageTemplate, $item)
             : pswdo_build_release_schedule_sms_message($item));
         try {
-            pswdo_send_sms_via_philsms($recipient, $message);
+            aics_sms_send($recipient, $message);
             pswdo_save_sms_delivery_audit($connection, $requestId, 'Release Schedule SMS', $message, $accountId, 'sent');
             $sentCount++;
         } catch (Throwable) {
@@ -3543,164 +3544,7 @@ function pswdo_normalize_sms_decision_status(string $status): string
 
 function pswdo_normalize_sms_recipient(string $rawPhone): string
 {
-    $digits = preg_replace('/\D+/', '', $rawPhone);
-    if (!is_string($digits) || $digits === '') {
-        throw new RuntimeException('Invalid contact number format.');
-    }
-
-    if (str_starts_with($digits, '09') && strlen($digits) === 11) {
-        return '63' . substr($digits, 1);
-    }
-    if (str_starts_with($digits, '639') && strlen($digits) === 12) {
-        return $digits;
-    }
-    if (str_starts_with($digits, '9') && strlen($digits) === 10) {
-        return '63' . $digits;
-    }
-    if (str_starts_with($digits, '63') && strlen($digits) === 12) {
-        return $digits;
-    }
-
-    throw new RuntimeException('Invalid applicant mobile number. Use PH mobile format like 09XXXXXXXXX.');
-}
-
-/**
- * @return array<string, mixed>
- */
-function pswdo_send_sms_via_philsms(string $recipient, string $message): array
-{
-    if (!function_exists('curl_init')) {
-        throw new RuntimeException('cURL extension is required to send SMS.');
-    }
-
-    $apiToken = aics_philsms_api_token();
-
-    $senderCandidates = [];
-    $configuredSender = trim((string) AICS_PHILSMS_SENDER_ID);
-    if ($configuredSender !== '') {
-        $senderCandidates[] = $configuredSender;
-    }
-    // Common default sender id for accounts without approved custom sender ID.
-    $senderCandidates[] = 'PhilSMS';
-    // Keep custom app sender as fallback when approved in provider dashboard.
-    $senderCandidates[] = 'AICSPSWDO';
-    $senderCandidates = array_values(array_unique(array_filter($senderCandidates, static fn ($value): bool => is_string($value) && trim($value) !== '')));
-
-    $baseUrl = getenv('PHILSMS_BASE_URL');
-    $baseUrl = is_string($baseUrl) ? trim($baseUrl) : '';
-    $endpoints = [];
-
-    if ($baseUrl !== '') {
-        $endpoints[] = rtrim($baseUrl, '/') . '/api/v3/sms/send';
-    }
-    $endpoints[] = 'https://dashboard.philsms.com/api/v3/sms/send';
-    $endpoints[] = 'https://app.philsms.com/api/v3/sms/send';
-
-    $lastError = 'Unable to send SMS.';
-    foreach (array_values(array_unique($endpoints)) as $endpoint) {
-        foreach ($senderCandidates as $senderId) {
-            $payload = [
-                'recipient' => $recipient,
-                'sender_id' => $senderId,
-                'type' => 'plain',
-                'message' => $message,
-            ];
-
-            $result = pswdo_send_sms_via_philsms_endpoint($endpoint, $apiToken, $payload);
-            if ((bool) ($result['ok'] ?? false) === true) {
-                $data = (array) ($result['data'] ?? ['status' => 'success']);
-                $data['sender_id_used'] = $senderId;
-                $data['provider_endpoint_used'] = $endpoint;
-                return $data;
-            }
-
-            $errorText = trim((string) ($result['error'] ?? ''));
-            if ($errorText !== '') {
-                $lastError = $errorText;
-            }
-
-            $lowerError = strtolower($lastError);
-            $isAuthError = str_contains($lowerError, 'unauthenticated');
-            $isUnauthorizedSenderError = str_contains($lowerError, 'sender id') && str_contains($lowerError, 'not authorized');
-
-            // Try next sender when sender id is unauthorized.
-            if ($isUnauthorizedSenderError) {
-                continue;
-            }
-            // Try next endpoint only when auth failed for current endpoint.
-            if ($isAuthError) {
-                break;
-            }
-            // For non-auth and non-sender errors, stop retrying to avoid duplicates.
-            throw new RuntimeException($lastError);
-        }
-    }
-
-    throw new RuntimeException($lastError);
-}
-
-/**
- * @param array<string, mixed> $payload
- * @return array{ok:bool,data?:array<string,mixed>,error?:string}
- */
-function pswdo_send_sms_via_philsms_endpoint(string $endpoint, string $apiToken, array $payload): array
-{
-    $ch = curl_init($endpoint);
-    if ($ch === false) {
-        return ['ok' => false, 'error' => 'Unable to initialize SMS transport.'];
-    }
-
-    curl_setopt_array($ch, [
-        CURLOPT_POST => true,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_HTTPHEADER => [
-            'Authorization: Bearer ' . $apiToken,
-            'Content-Type: application/json',
-            'Accept: application/json',
-        ],
-        CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE),
-        CURLOPT_TIMEOUT => 25,
-        CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_MAXREDIRS => 5,
-        CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
-        CURLOPT_SSL_VERIFYPEER => false,
-    ]);
-
-    $response = curl_exec($ch);
-    if ($response === false) {
-        $curlError = curl_error($ch);
-        curl_close($ch);
-        return ['ok' => false, 'error' => 'Unable to send SMS (network error): ' . $curlError];
-    }
-
-    $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    $decoded = json_decode((string) $response, true);
-    $apiMessage = '';
-    if (is_array($decoded)) {
-        $apiMessage = trim((string) ($decoded['message'] ?? ''));
-    }
-
-    if ($httpCode < 200 || $httpCode >= 300) {
-        return [
-            'ok' => false,
-            'error' => $apiMessage !== '' ? ('SMS sending failed: ' . $apiMessage) : ('SMS sending failed with HTTP ' . $httpCode . '.'),
-        ];
-    }
-
-    if (is_array($decoded) && strtolower((string) ($decoded['status'] ?? 'success')) === 'error') {
-        return [
-            'ok' => false,
-            'error' => $apiMessage !== '' ? ('SMS sending failed: ' . $apiMessage) : 'SMS provider returned an error.',
-        ];
-    }
-
-    return [
-        'ok' => true,
-        'data' => is_array($decoded) ? $decoded : ['status' => 'success', 'raw' => (string) $response],
-    ];
+    return aics_sms_normalize_phone($rawPhone);
 }
 
 function pswdo_normalize_prescreening_tab(string $tab): string

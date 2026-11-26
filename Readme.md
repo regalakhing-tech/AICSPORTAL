@@ -51,7 +51,7 @@ Pending Review → Incomplete Requirements / For Interview → Under Review → 
 | Database | **MySQL / MariaDB** (XAMPP), database `AICSdb`, `utf8mb4` |
 | Frontend | HTML5, CSS, vanilla JavaScript, Font Awesome, MapLibre GL (maps) |
 | PDFs and email | FPDF (reports), PHPMailer (SMTP) |
-| SMS | [PhilSMS](https://philsms.com) (OTP and applicant notices) |
+| SMS | [iProgSMS](https://www.iprogsms.com) (OTP and applicant notices) |
 | AI worker | **Python 3.10+** (tested on 3.13), Tesseract OCR, Poppler, OpenCV, PyMuPDF |
 | AI providers | Google Gemini (document vision, shown to users as **"AICS AI"**), Groq `openai/gpt-oss-20b` (advisory text review and chat) |
 | Optional tamper model | Local ADCD-Net / DocTamper service on `127.0.0.1:5001` |
@@ -74,7 +74,7 @@ C:\xampp\htdocs\AICS\
     ├── ADMIN\                  Admin portal (+ backups\)
     ├── chatbot\                Landing-page guide and in-portal applicant assistant
     ├── includes\               Shared PHP: AI reviews, priority rules, requirements, mailer, PHPMailer
-    ├── config\                 database.php (DB + PhilSMS), mail.php (SMTP)
+    ├── config\                 database.php (DB + iProgSMS), mail.php (SMTP)
     ├── database\               AICSdb.sql — canonical schema and seed data
     ├── ai_processor\           Python OCR / AI document-review worker
     ├── tools\                  Setup, backfill, probe, and validation scripts
@@ -139,7 +139,7 @@ The first admin sign-in attempt seeds a default administrator if none exists:
 
 > **Change this password immediately** (Admin → Change Password). Then create PSWDO staff accounts from **Admin → User Management**.
 
-Applicants register themselves from the applicant login page. Sign-up sends an OTP by SMS, so PhilSMS must be configured (see below). Applicants without email sign in with their `09XXXXXXXXX` mobile number.
+Applicants register themselves from the applicant login page. Sign-up sends an OTP by SMS, so iProgSMS must be configured (see below). Applicants without email sign in with their `09XXXXXXXXX` mobile number.
 
 ---
 
@@ -149,10 +149,10 @@ All settings are read from **environment variables** with local fallbacks. On Wi
 
 ```powershell
 # Administrator PowerShell
-[Environment]::SetEnvironmentVariable('PHILSMS_API_TOKEN', '<token>', 'Machine')
+[Environment]::SetEnvironmentVariable('IPROGSMS_API_TOKEN', '<token>', 'Machine')
 ```
 
-For local XAMPP you can skip environment variables for the PhilSMS and email credentials: copy `config/secrets.local.example.php` to `config/secrets.local.php` and fill it in. That file is git-ignored. Environment variables still take precedence when both are set.
+For local XAMPP you can skip environment variables for the iProgSMS and email credentials: copy `config/secrets.local.example.php` to `config/secrets.local.php` and fill it in. That file is git-ignored. Environment variables still take precedence when both are set.
 
 ### Database: `config/database.php`
 
@@ -164,14 +164,15 @@ For local XAMPP you can skip environment variables for the PhilSMS and email cre
 | `AICS_DB_PASS` | *(empty, the XAMPP default)* |
 | `AICS_DB_NAME` | `AICSdb` |
 
-### SMS: PhilSMS
+### SMS: iProgSMS
 
 | Variable | Purpose |
 |---|---|
-| `PHILSMS_API_TOKEN` | API token for OTP and applicant notices |
-| `PHILSMS_SENDER_ID` | Sender name (default `PhilSMS`) |
-| `PHILSMS_BASE_URL` | Optional API base URL override |
+| `IPROGSMS_API_TOKEN` | API token for OTP and applicant notices |
+| `IPROGSMS_SMS_PROVIDER` | Optional route: `0` (default), `1`, or `2` |
 | `AICS_MSWDO_NOTIFICATION_MODE` | `simulate` (default). MSWDO notices are simulation-only in this prototype |
+
+SMS requests use the server-side JSON API and are considered queued only when iProgSMS returns a message ID. Queue acceptance is not confirmation of handset delivery. Shared senders support Globe/TM and DITO; Smart/TNT requires an approved custom sender and supported route. Account verification and sufficient credits are required. See [iProgSMS API documentation](https://www.iprogsms.com/api/v1/documentation).
 
 ### Email: `config/mail.php`
 
@@ -346,7 +347,7 @@ Railway builds the `Dockerfile` automatically. The container uses the same folde
    | `AICS_DB_HOST` | MariaDB's private host (ends in `.railway.internal`) |
    | `AICS_DB_PORT` / `AICS_DB_USER` / `AICS_DB_PASS` | `3306` / `root` / MariaDB's password |
    | `AICS_DB_NAME` | `AICSdb` |
-   | `PHILSMS_API_TOKEN` | PhilSMS token |
+   | `IPROGSMS_API_TOKEN` | iProgSMS token |
    | `MAIL_DRIVER` | `simulate` on the Hobby plan (Railway blocks SMTP there); `smtp` plus `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM_ADDRESS` on Pro |
    | `AICS_GEMINI_API_KEY` | Gemini key (AICS AI document scanner) |
    | `AICS_EXTERNAL_AI_ENABLED` / `AICS_EXTERNAL_AI_API_KEY` | `1` / Groq key (advisory review, applicant guide) |
@@ -365,7 +366,7 @@ The optional ADCD-Net tamper model is not deployed (its weights are too large fo
 |---|---|
 | "Database connection failed" | Check MySQL is running in XAMPP and `AICSdb` exists. Re-import `database/AICSdb.sql` |
 | New environment variable isn't picked up | Close the XAMPP Control Panel completely (not just Apache), reopen it, and start Apache again |
-| OTP / SMS not sent | Check `PHILSMS_API_TOKEN` and your PhilSMS balance |
+| OTP / SMS not sent | Check `IPROGSMS_API_TOKEN` and your iProgSMS balance |
 | Emails not delivered | Use a Gmail **App Password**, not your normal password, or set `MAIL_DRIVER=simulate` to write emails to `storage/emails/` |
 | AI card says "Local OCR only" | Gemini key missing, rate-limited, or timed out. The review still completes. Check `aics-ai.env` and run the probe |
 | AI review stuck "processing" | Check `AICS_PYTHON_EXECUTABLE` is a full path to `python.exe` and look in `ai_processor/logs/`. Stale jobs time out after `AICS_AI_STALE_MINUTES` (default 30) and are retried automatically |

@@ -25,24 +25,15 @@ if (!defined('AICS_DB_PORT')) {
     define('AICS_DB_PORT', (int) ($aicsHttpTestMode ? (getenv('AICS_TEST_DB_PORT') ?: 0) : (getenv('AICS_DB_PORT') ?: 3306)));
 }
 
-// Server-only PhilSMS configuration. The environment variable is preferred;
-// under XAMPP the git-ignored config/secrets.local.php supplies the token
-// shared by applicant OTP and PSWDO notices.
+// Server-only iProgSMS settings shared by applicant OTP and PSWDO notices.
+// Environment variables take precedence over the ignored local secrets file.
 $aicsLocalSecrets = is_file(__DIR__ . '/secrets.local.php') ? (array) require __DIR__ . '/secrets.local.php' : [];
-if (!defined('AICS_PHILSMS_API_TOKEN')) {
-    define('AICS_PHILSMS_API_TOKEN', trim((string) (getenv('PHILSMS_API_TOKEN') ?: ($aicsLocalSecrets['PHILSMS_API_TOKEN'] ?? ''))));
+if (!defined('AICS_IPROGSMS_API_TOKEN')) {
+    define('AICS_IPROGSMS_API_TOKEN', trim((string) (getenv('IPROGSMS_API_TOKEN') ?: ($aicsLocalSecrets['IPROGSMS_API_TOKEN'] ?? ''))));
 }
-if (!defined('AICS_PHILSMS_SENDER_ID')) {
-    define('AICS_PHILSMS_SENDER_ID', trim((string) (getenv('PHILSMS_SENDER_ID') ?: 'PhilSMS')));
-}
-if (!defined('AICS_PHILSMS_TOKEN_SOURCE')) {
-    $philsmsEnvironmentToken = getenv('PHILSMS_API_TOKEN');
-    define(
-        'AICS_PHILSMS_TOKEN_SOURCE',
-        is_string($philsmsEnvironmentToken) && trim($philsmsEnvironmentToken) !== ''
-            ? 'environment variable PHILSMS_API_TOKEN'
-            : 'config/secrets.local.php'
-    );
+if (!defined('AICS_IPROGSMS_SMS_PROVIDER')) {
+    $iprogRoute = getenv('IPROGSMS_SMS_PROVIDER');
+    define('AICS_IPROGSMS_SMS_PROVIDER', $iprogRoute !== false && $iprogRoute !== '' ? $iprogRoute : '0');
 }
 
 // MSWDO notices are deliberately simulation-only during the prototype phase.
@@ -50,47 +41,6 @@ if (!defined('AICS_PHILSMS_TOKEN_SOURCE')) {
 // from this configuration file.
 if (!defined('AICS_MSWDO_NOTIFICATION_MODE')) {
     define('AICS_MSWDO_NOTIFICATION_MODE', strtolower(trim((string) (getenv('AICS_MSWDO_NOTIFICATION_MODE') ?: 'simulate'))));
-}
-
-/**
- * Returns the bare PhilSMS token for use after the fixed `Bearer ` prefix is
- * added to the Authorization header. This tolerates common local .env/config
- * mistakes without ever returning the token to a browser or log.
- */
-function aics_philsms_api_token(): string
-{
-    $metadata = aics_philsms_api_token_metadata();
-    if ($metadata['token'] === '') {
-        throw new RuntimeException(
-            'PhilSMS is not configured. Set PHILSMS_API_TOKEN in the Apache environment and restart Apache.'
-        );
-    }
-
-    return $metadata['token'];
-}
-
-/** @return array{token:string,source:string,length:int,whitespace_removed:bool,bearer_prefix_removed:bool,quotes_removed:bool} */
-function aics_philsms_api_token_metadata(): array
-{
-    $rawToken = (string) AICS_PHILSMS_API_TOKEN;
-    $token = trim($rawToken);
-    $whitespaceRemoved = $token !== $rawToken;
-    $hadBearerPrefix = preg_match('/^Bearer\s+/i', $token) === 1;
-    $token = preg_replace('/^Bearer\s+/i', '', $token) ?? '';
-    $token = trim($token);
-    $quotesRemoved = false;
-    if (strlen($token) >= 2 && (($token[0] === '"' && $token[-1] === '"') || ($token[0] === "'" && $token[-1] === "'"))) {
-        $token = trim(substr($token, 1, -1));
-        $quotesRemoved = true;
-    }
-    return [
-        'token' => $token,
-        'source' => AICS_PHILSMS_TOKEN_SOURCE,
-        'length' => strlen($token),
-        'whitespace_removed' => $whitespaceRemoved,
-        'bearer_prefix_removed' => $hadBearerPrefix,
-        'quotes_removed' => $quotesRemoved,
-    ];
 }
 
 /**

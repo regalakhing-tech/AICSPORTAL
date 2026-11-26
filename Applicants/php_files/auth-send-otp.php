@@ -2,13 +2,10 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/auth-common.php';
+require_once __DIR__ . '/../../includes/sms-client.php';
 
 header('Content-Type: application/json; charset=utf-8');
 
-// Token comes from config/database.php (environment variable or config/secrets.local.php).
-const PHILSMS_API_TOKEN = AICS_PHILSMS_API_TOKEN;
-const PHILSMS_API_URL   = 'https://dashboard.philsms.com/api/v3/sms/send';
-const PHILSMS_SENDER_ID = 'PhilSMS';
 const OTP_COOLDOWN_SECS = 300; // 5 minutes cooldown
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST' && $_SERVER['REQUEST_METHOD'] !== 'GET') {
@@ -77,75 +74,33 @@ try {
     $otpCode = sprintf('%06d', mt_rand(100000, 999999));
 }
 
-// Format phone number for PhilSMS (expects 639xxxxxxxxx)
-$philsmsRecipient = $normalizedPhone;
-if (str_starts_with($philsmsRecipient, '09')) {
-    $philsmsRecipient = '63' . substr($philsmsRecipient, 1);
-} elseif (str_starts_with($philsmsRecipient, '+63')) {
-    $philsmsRecipient = substr($philsmsRecipient, 1);
-}
-
 $smsMessage = "AICS Portal: Your verification code is {$otpCode}. It is valid for 5 minutes. Please do not share this code with anyone.";
 
-// Send via PhilSMS API v3
-$smsSent = false;
-$philsmsResponse = null;
-$philsmsError = null;
-
-$postPayload = json_encode([
-    'recipient' => $philsmsRecipient,
-    'sender_id' => PHILSMS_SENDER_ID,
-    'type' => 'plain',
-    'message' => $smsMessage,
-]);
-
-$curl = curl_init();
-curl_setopt_array($curl, [
-    CURLOPT_URL => PHILSMS_API_URL,
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_ENCODING => '',
-    CURLOPT_MAXREDIRS => 10,
-    CURLOPT_TIMEOUT => 15,
-    CURLOPT_FOLLOWLOCATION => true,
-    CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
-    CURLOPT_CUSTOMREQUEST => 'POST',
-    CURLOPT_POSTFIELDS => $postPayload,
-    CURLOPT_HTTPHEADER => [
-        'Authorization: Bearer ' . PHILSMS_API_TOKEN,
-        'Content-Type: application/json',
-        'Accept: application/json',
-    ],
-    CURLOPT_SSL_VERIFYPEER => false, // local development compatibility
-]);
-
-$rawResponse = curl_exec($curl);
-$curlError = curl_error($curl);
-$httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
-curl_close($curl);
-
-if ($rawResponse !== false) {
-    $philsmsResponse = json_decode($rawResponse, true);
-    if (isset($philsmsResponse['status']) && $philsmsResponse['status'] === 'success') {
-        $smsSent = true;
-    } else {
-        $philsmsError = $philsmsResponse['message'] ?? 'PhilSMS returned an unsuccessful response.';
-    }
-} else {
-    $philsmsError = 'cURL error: ' . $curlError;
+try {
+    $smsResult = aics_sms_send($normalizedPhone, $smsMessage);
+} catch (Throwable $error) {
+    http_response_code(502);
+    echo json_encode([
+        'success' => false,
+        'sms_delivered' => false,
+        'error' => 'sms_send_failed',
+        'message' => $error->getMessage(),
+    ]);
+    return;
 }
 
-// Store an independent OTP attempt for this phone number.
+// Start the OTP lifetime and cooldown only after queue acceptance.
+$now = time();
 aics_signup_otp_store_attempt($_SESSION, $attemptId, $normalizedPhone, $otpCode, $now, OTP_COOLDOWN_SECS);
 
-// Return structured response (OTP code is sent to user's phone via PhilSMS, not exposed on the website)
+// The OTP itself is never returned to the browser.
 echo json_encode([
     'success' => true,
-    'sms_delivered' => $smsSent,
-    'message' => $smsSent 
-        ? "Verification code sent to {$normalizedPhone}. Please check your phone SMS." 
-        : "Failed to send SMS: " . ($philsmsError ?? 'Service error'),
+    'sms_delivered' => false,
+    'sms_queued' => true,
+    'message' => "Verification code queued for {$normalizedPhone}. Please check your phone SMS.",
     'phone' => $normalizedPhone,
-    'philsms_uid' => $philsmsResponse['data']['uid'] ?? null,
+    'message_id' => $smsResult['message_id'],
     'cooldown_seconds' => OTP_COOLDOWN_SECS,
     'expires_in' => OTP_COOLDOWN_SECS
 ]);

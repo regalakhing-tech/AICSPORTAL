@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/auth-common.php';
+require_once __DIR__ . '/../../includes/sms-client.php';
 
 function aics_ensure_password_reset_schema(mysqli $connection): void
 {
@@ -69,28 +70,6 @@ function aics_reset_otp_status(?array $request, string $code, int $now): string
 
 function aics_send_password_reset_sms(string $phone, string $code): bool
 {
-    if (!function_exists('curl_init')) throw new RuntimeException('SMS service is unavailable.');
-    $curl = curl_init('https://dashboard.philsms.com/api/v3/sms/send');
-    if ($curl === false) throw new RuntimeException('SMS service is unavailable.');
-    curl_setopt_array($curl, [
-        CURLOPT_POST => true,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT => 15,
-        CURLOPT_HTTPHEADER => [
-            'Authorization: Bearer ' . aics_philsms_api_token(),
-            'Content-Type: application/json',
-            'Accept: application/json',
-        ],
-        CURLOPT_POSTFIELDS => json_encode([
-            'recipient' => '63' . substr($phone, 1),
-            'sender_id' => AICS_PHILSMS_SENDER_ID,
-            'type' => 'plain',
-            'message' => "AICS Portal: Your password reset code is {$code}. It expires in 5 minutes. Do not share this code.",
-        ]),
-    ]);
-    $response = curl_exec($curl);
-    $httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
-    curl_close($curl);
-    $payload = is_string($response) ? json_decode($response, true) : null;
-    return $httpCode >= 200 && $httpCode < 300 && is_array($payload) && ($payload['status'] ?? '') === 'success';
+    aics_sms_send($phone, "AICS Portal: Your password reset code is {$code}. It expires in 5 minutes. Do not share this code.");
+    return true;
 }
